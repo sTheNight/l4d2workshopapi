@@ -1,0 +1,31 @@
+{
+  "name": "l4d2-workshop-api",
+  "version": "1.0.0",
+  "description": "Open-source Left 4 Dead 2 (Steam AppID 550) Workshop API backend supporting both Cloudflare Workers and Node.js/Docker.",
+  "type": "module",
+  "private": false,
+  "license": "AGPL-3.0-only",
+  "scripts": {
+    "dev:node": "tsx watch src/entry-node.ts",
+    "dev:worker": "wrangler dev",
+    "build": "tsc -p tsconfig.build.json",
+    "build:worker": "wrangler deploy --dry-run --outdir dist-worker",
+    "start": "node dist/entry-node.js",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@hono/node-server": "^1.13.7",
+    "hono": "^4.6.16"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250109.0",
+    "@types/node": "^22.10.5",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3",
+    "vitest": "^2.1.8",
+    "wrangler": "^3.101.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

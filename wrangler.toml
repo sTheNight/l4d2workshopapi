@@ -1,0 +1,16 @@
+name = "l4d2-workshop-api"
+main = "src/entry-worker.ts"
+compatibility_date = "2024-12-01"
+
+[vars]
+APP_ID = "550"
+PAGE_SIZE = "20"
+CACHE_TTL_LIST = "120"
+CACHE_TTL_DETAIL = "300"
+CORS_ORIGIN = "*"
+REQUEST_TIMEOUT_MS = "10000"
+
+# 请通过 secret 设置 STEAM_API_KEY（切勿硬编码到配置文件中）：
+# npx wrangler secret put STEAM_API_KEY
+# 可选：自定义 CDN IP 池 JSON
+# npx wrangler secret put IP_POOL_JSON
