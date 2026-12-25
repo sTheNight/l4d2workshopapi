@@ -1,4 +1,4 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { cors } from 'hono/cors';
 import { NoopCache, type ResponseCache } from './cache.js';
 import { resolveIpPool } from './ips.js';
@@ -11,16 +11,34 @@ import {
   VALID_SORT_KEYS,
   type FetchLike,
 } from './steam.js';
-import type { AppConfig, HealthResponse, RuntimeMode, SortKey } from './types.js';
+import type { AppConfig, AppEnv, HealthResponse, RuntimeMode, SortKey, WorkshopItem } from './types.js';
 
 export const MAX_PARSE_BATCH_SIZE = 100;
 
 export interface CreateAppOptions {
   mode: RuntimeMode;
-  getConfig: () => AppConfig;
+  getConfig: (env?: AppEnv) => AppConfig;
   cache?: ResponseCache;
   resolver?: FileResolver;
   fetchImpl?: FetchLike;
+}
+
+type AppContext = Context<{ Bindings: AppEnv }>;
+
+function scheduleCacheWrite(c: AppContext, writePromise: Promise<void>): void {
+  const safePromise = writePromise.catch(() => {
+    // Cache write errors must never fail the response.
+  });
+  try {
+    const ctx = c.executionCtx;
+    if (ctx && typeof ctx.waitUntil === 'function') {
+      ctx.waitUntil(safePromise);
+      return;
+    }
+  } catch {
+    // Node.js runtime does not expose executionCtx.
+  }
+  void safePromise;
 }
 
 function parsePositiveIntQuery(raw: string | undefined, fallback: number): number | null {
@@ -80,24 +98,43 @@ function redactMessage(message: string, secret?: string): string {
   return message.split(secret).join('[REDACTED]');
 }
 
-export function createApp(options: CreateAppOptions): Hono {
-  const app = new Hono();
+export function createApp(options: CreateAppOptions): Hono<{ Bindings: AppEnv }> {
+  const app = new Hono<{ Bindings: AppEnv }>();
   const cache = options.cache ?? new NoopCache();
   const fetchImpl = options.fetchImpl ?? fetch;
   const resolver = options.resolver ?? createDefaultResolver(fetchImpl);
+  const inFlight = new Map<string, Promise<string>>();
+
+  let cachedCorsOrigin: string | undefined;
+  let cachedCorsMiddleware: ReturnType<typeof cors> | undefined;
+
+  async function coalesce(key: string, loader: () => Promise<string>): Promise<string> {
+    const existing = inFlight.get(key);
+    if (existing) {
+      return existing;
+    }
+    const promise = loader().finally(() => {
+      inFlight.delete(key);
+    });
+    inFlight.set(key, promise);
+    return promise;
+  }
 
   app.use('*', async (c, next) => {
-    const config = options.getConfig();
-    const middleware = cors({
-      origin: config.corsOrigin,
-      allowMethods: ['GET', 'POST', 'OPTIONS'],
-      allowHeaders: ['Content-Type', 'Authorization'],
-    });
-    return middleware(c, next);
+    const config = options.getConfig(c.env);
+    if (!cachedCorsMiddleware || cachedCorsOrigin !== config.corsOrigin) {
+      cachedCorsOrigin = config.corsOrigin;
+      cachedCorsMiddleware = cors({
+        origin: config.corsOrigin,
+        allowMethods: ['GET', 'POST', 'OPTIONS'],
+        allowHeaders: ['Content-Type', 'Authorization'],
+      });
+    }
+    return cachedCorsMiddleware(c, next);
   });
 
   app.onError((err, c) => {
-    const config = options.getConfig();
+    const config = options.getConfig(c.env);
     if (err instanceof SteamApiError) {
       return c.json(
         { error: redactMessage(err.message, config.steamApiKey) },
@@ -113,7 +150,7 @@ export function createApp(options: CreateAppOptions): Hono {
   });
 
   app.get('/health', (c) => {
-    const config = options.getConfig();
+    const config = options.getConfig(c.env);
     const body: HealthResponse = {
       ok: true,
       mode: options.mode,
@@ -123,7 +160,7 @@ export function createApp(options: CreateAppOptions): Hono {
   });
 
   app.get('/list', async (c) => {
-    const config = options.getConfig();
+    const config = options.getConfig(c.env);
     if (!config.steamApiKey) {
       return c.json({ error: 'STEAM_API_KEY is not configured' }, 503);
     }
@@ -160,16 +197,18 @@ export function createApp(options: CreateAppOptions): Hono {
       }
     }
 
-    const result = await queryWorkshopList(
-      { page, q, sort, filetype, tags },
-      config,
-      fetchImpl,
-    );
-    const json = JSON.stringify(result);
-
-    if (config.cacheTtlList > 0) {
-      await cache.set(cacheKey, json, config.cacheTtlList);
-    }
+    const json = await coalesce(cacheKey, async () => {
+      const result = await queryWorkshopList(
+        { page, q, sort, filetype, tags },
+        config,
+        fetchImpl,
+      );
+      const serialized = JSON.stringify(result);
+      if (config.cacheTtlList > 0) {
+        scheduleCacheWrite(c, cache.set(cacheKey, serialized, config.cacheTtlList));
+      }
+      return serialized;
+    });
 
     return c.body(json, 200, {
       'Content-Type': 'application/json; charset=utf-8',
@@ -178,7 +217,7 @@ export function createApp(options: CreateAppOptions): Hono {
   });
 
   app.get('/detail', async (c) => {
-    const config = options.getConfig();
+    const config = options.getConfig(c.env);
     if (!config.steamApiKey) {
       return c.json({ error: 'STEAM_API_KEY is not configured' }, 503);
     }
@@ -201,17 +240,19 @@ export function createApp(options: CreateAppOptions): Hono {
       }
     }
 
-    const result = await getWorkshopDetailResponse(
-      id,
-      config,
-      { includePreviews },
-      fetchImpl,
-    );
-    const json = JSON.stringify(result);
-
-    if (config.cacheTtlDetail > 0) {
-      await cache.set(cacheKey, json, config.cacheTtlDetail);
-    }
+    const json = await coalesce(cacheKey, async () => {
+      const result = await getWorkshopDetailResponse(
+        id,
+        config,
+        { includePreviews },
+        fetchImpl,
+      );
+      const serialized = JSON.stringify(result);
+      if (config.cacheTtlDetail > 0) {
+        scheduleCacheWrite(c, cache.set(cacheKey, serialized, config.cacheTtlDetail));
+      }
+      return serialized;
+    });
 
     return c.body(json, 200, {
       'Content-Type': 'application/json; charset=utf-8',
@@ -220,7 +261,7 @@ export function createApp(options: CreateAppOptions): Hono {
   });
 
   app.post('/parse', async (c) => {
-    const config = options.getConfig();
+    const config = options.getConfig(c.env);
     let payload: unknown;
     try {
       payload = await c.req.json();
@@ -237,12 +278,61 @@ export function createApp(options: CreateAppOptions): Hono {
       return c.json([]);
     }
 
-    const items = await resolver.resolve(ids, config);
-    return c.json(items);
+    if (config.cacheTtlDetail <= 0) {
+      const items = await resolver.resolve(ids, config);
+      return c.json(items);
+    }
+
+    const cachedById = new Map<string, WorkshopItem>();
+    const cachedEntries = await Promise.all(
+      ids.map(async (id) => ({
+        id,
+        raw: await cache.get(`parse:${config.appId}:${id}`),
+      })),
+    );
+
+    const missingIds: string[] = [];
+    for (const entry of cachedEntries) {
+      if (entry.raw) {
+        try {
+          cachedById.set(entry.id, JSON.parse(entry.raw) as WorkshopItem);
+          continue;
+        } catch {
+          // Treat corrupted cache entry as miss.
+        }
+      }
+      missingIds.push(entry.id);
+    }
+
+    if (missingIds.length === 0) {
+      return c.json(ids.map((id) => cachedById.get(id)!));
+    }
+
+    const resolvedItems = await resolver.resolve(missingIds, config);
+    const resolvedById = new Map<string, WorkshopItem>();
+    for (const item of resolvedItems) {
+      if (!item.publishedfileid) continue;
+      resolvedById.set(item.publishedfileid, item);
+      if (item.result === 1 && (Boolean(item.file_url) || !config.parseFallbackUrl)) {
+        scheduleCacheWrite(
+          c,
+          cache.set(
+            `parse:${config.appId}:${item.publishedfileid}`,
+            JSON.stringify(item),
+            config.cacheTtlDetail,
+          ),
+        );
+      }
+    }
+
+    const ordered = ids
+      .map((id) => cachedById.get(id) ?? resolvedById.get(id))
+      .filter((item): item is WorkshopItem => Boolean(item));
+    return c.json(ordered);
   });
 
   app.get('/ips', (c) => {
-    const config = options.getConfig();
+    const config = options.getConfig(c.env);
     const format = c.req.query('format')?.trim() || 'entries';
     if (format !== 'entries') {
       return c.json({ error: 'Invalid query parameter: format must be "entries"' }, 400);
