@@ -50,44 +50,41 @@ export class SteamHttpResolver implements FileResolver {
   async resolve(ids: string[], config: AppConfig): Promise<WorkshopItem[]> {
     if (ids.length === 0) return [];
 
-    const legacyItems = await getLegacyPublishedFileDetails(ids, config, this.fetchImpl);
     const byId = new Map<string, WorkshopItem>();
-    for (const item of legacyItems) {
-      if (item.publishedfileid) {
-        byId.set(item.publishedfileid, item);
-      }
-    }
 
-    // Best-effort enrichment for metadata/children/required_items when STEAM_API_KEY is present.
+    // Run legacy direct-link lookup and enriched metadata lookup in parallel when STEAM_API_KEY is present.
     if (config.steamApiKey) {
-      const needsEnrich = ids.filter((id) => {
-        const item = byId.get(id);
-        return (
-          !item ||
-          item.children.length === 0 ||
-          item.required_items.length === 0 ||
-          item.tags.length === 0 ||
-          !item.title
-        );
-      });
+      const [legacyResult, enrichedResult] = await Promise.allSettled([
+        getLegacyPublishedFileDetails(ids, config, this.fetchImpl),
+        getPublishedFileDetails(ids, config, undefined, this.fetchImpl),
+      ]);
 
-      if (needsEnrich.length > 0) {
-        try {
-          const enrichedItems = await getPublishedFileDetails(
-            needsEnrich,
-            config,
-            undefined,
-            this.fetchImpl,
+      if (legacyResult.status === 'rejected') {
+        throw legacyResult.reason;
+      }
+
+      for (const item of legacyResult.value) {
+        if (item.publishedfileid) {
+          byId.set(item.publishedfileid, item);
+        }
+      }
+
+      // Best-effort enrichment for metadata/children/required_items.
+      if (enrichedResult.status === 'fulfilled') {
+        for (const enriched of enrichedResult.value) {
+          if (!enriched.publishedfileid) continue;
+          const existing = byId.get(enriched.publishedfileid);
+          byId.set(
+            enriched.publishedfileid,
+            existing ? mergeItemMetadata(existing, enriched) : enriched,
           );
-          for (const enriched of enrichedItems) {
-            const existing = byId.get(enriched.publishedfileid);
-            byId.set(
-              enriched.publishedfileid,
-              existing ? mergeItemMetadata(existing, enriched) : enriched,
-            );
-          }
-        } catch {
-          // Non-fatal: keep legacy parse results.
+        }
+      }
+    } else {
+      const legacyItems = await getLegacyPublishedFileDetails(ids, config, this.fetchImpl);
+      for (const item of legacyItems) {
+        if (item.publishedfileid) {
+          byId.set(item.publishedfileid, item);
         }
       }
     }
