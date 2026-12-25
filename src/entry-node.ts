@@ -8,7 +8,7 @@ const cache = new MemoryLruCache(500);
 
 const app = createApp({
   mode: 'node',
-  getConfig: () => loadConfig(),
+  getConfig: () => config,
   cache,
 });
 
