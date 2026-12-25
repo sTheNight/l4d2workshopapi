@@ -28,20 +28,38 @@ function isValidIpAddress(value: string): boolean {
   return false;
 }
 
+let cachedIpPoolKey: string | undefined;
+let cachedIpPoolValue: CdnIpOption[] | undefined;
+
+function cloneIpPool(pool: readonly CdnIpOption[]): CdnIpOption[] {
+  return pool.map((entry) => ({ ...entry }));
+}
+
 export function resolveIpPool(ipPoolJson?: string): CdnIpOption[] {
-  if (!ipPoolJson || !ipPoolJson.trim()) {
-    return DEFAULT_CDN_IPS.map((entry) => ({ ...entry }));
+  const cacheKey = ipPoolJson?.trim() ?? '';
+  if (cachedIpPoolKey === cacheKey && cachedIpPoolValue) {
+    return cloneIpPool(cachedIpPoolValue);
+  }
+
+  if (!cacheKey) {
+    cachedIpPoolKey = '';
+    cachedIpPoolValue = DEFAULT_CDN_IPS.map((entry) => ({ ...entry }));
+    return cloneIpPool(cachedIpPoolValue);
   }
 
   let parsed: unknown;
   try {
-    parsed = JSON.parse(ipPoolJson);
+    parsed = JSON.parse(cacheKey);
   } catch {
-    return DEFAULT_CDN_IPS.map((entry) => ({ ...entry }));
+    cachedIpPoolKey = cacheKey;
+    cachedIpPoolValue = DEFAULT_CDN_IPS.map((entry) => ({ ...entry }));
+    return cloneIpPool(cachedIpPoolValue);
   }
 
   if (!Array.isArray(parsed)) {
-    return DEFAULT_CDN_IPS.map((entry) => ({ ...entry }));
+    cachedIpPoolKey = cacheKey;
+    cachedIpPoolValue = DEFAULT_CDN_IPS.map((entry) => ({ ...entry }));
+    return cloneIpPool(cachedIpPoolValue);
   }
 
   const normalized: CdnIpOption[] = [];
@@ -68,9 +86,9 @@ export function resolveIpPool(ipPoolJson?: string): CdnIpOption[] {
     normalized.push(option);
   }
 
-  if (normalized.length === 0) {
-    return DEFAULT_CDN_IPS.map((entry) => ({ ...entry }));
-  }
+  cachedIpPoolKey = cacheKey;
+  cachedIpPoolValue =
+    normalized.length === 0 ? DEFAULT_CDN_IPS.map((entry) => ({ ...entry })) : normalized;
 
-  return normalized;
+  return cloneIpPool(cachedIpPoolValue);
 }
