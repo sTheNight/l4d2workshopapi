@@ -91,3 +91,42 @@ export interface HealthResponse {
   mode: RuntimeMode;
   steamApiKeyConfigured: boolean;
 }
+
+export type SteamPlayerStatus =
+  | 'ok'
+  | 'game_stats_unavailable'
+  | 'invalid_steamid64'
+  | 'profile_private'
+  | 'player_not_found'
+  | 'upstream_rate_limited'
+  | 'service_unavailable'
+  | 'request_timeout'
+  | 'upstream_failure';
+
+export interface SteamPlayerProfile {
+  steamid64: string;
+  nickname?: string;
+  avatar_url?: string;
+}
+
+export interface SteamWeaponStats {
+  shots?: number;
+  hits?: number;
+  kills?: number;
+  headshots?: number;
+  damage?: number;
+  accuracy_percent?: number;
+  headshot_rate_percent?: number;
+}
+
+export interface SteamPlayerGameStats {
+  playtime_seconds?: number;
+  overview?: Record<string, number>;
+  weapons?: Record<string, SteamWeaponStats>;
+}
+
+export interface SteamPlayerResponse {
+  status: SteamPlayerStatus;
+  player?: SteamPlayerProfile;
+  game?: SteamPlayerGameStats;
+}

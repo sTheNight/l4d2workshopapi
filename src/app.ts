@@ -3,6 +3,7 @@ import { cors } from 'hono/cors';
 import { NoopCache, type ResponseCache } from './cache.js';
 import { resolveIpPool } from './ips.js';
 import { createDefaultResolver, type FileResolver } from './parse.js';
+import { normalizeSteamId64, querySteamPlayer, type SteamPlayerQueryResult } from './player.js';
 import {
   getWorkshopDetailResponse,
   isPositiveIntString,
@@ -104,6 +105,7 @@ export function createApp(options: CreateAppOptions): Hono<{ Bindings: AppEnv }>
   const fetchImpl = options.fetchImpl ?? fetch;
   const resolver = options.resolver ?? createDefaultResolver(fetchImpl);
   const inFlight = new Map<string, Promise<string>>();
+  const playerInFlight = new Map<string, Promise<SteamPlayerQueryResult>>();
 
   let cachedCorsOrigin: string | undefined;
   let cachedCorsMiddleware: ReturnType<typeof cors> | undefined;
@@ -329,6 +331,63 @@ export function createApp(options: CreateAppOptions): Hono<{ Bindings: AppEnv }>
       .map((id) => cachedById.get(id) ?? resolvedById.get(id))
       .filter((item): item is WorkshopItem => Boolean(item));
     return c.json(ordered);
+  });
+
+  app.get('/v1/steam/player', async (c) => {
+    const config = options.getConfig(c.env);
+    if (!config.steamApiKey) {
+      return c.json({ status: 'service_unavailable' }, 503);
+    }
+
+    const steamid64 = normalizeSteamId64(c.req.query('steamid64'));
+    if (!steamid64) {
+      return c.json({ status: 'invalid_steamid64' }, 400);
+    }
+
+    const cacheKey = `player:${config.appId}:${steamid64}`;
+    if (config.cacheTtlDetail > 0) {
+      const cached = await cache.get(cacheKey);
+      if (cached) {
+        return c.body(cached, 200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'X-Cache': 'HIT',
+        });
+      }
+    }
+
+    let result: SteamPlayerQueryResult;
+    const playerInFlightKey = `inFlight:${cacheKey}`;
+    const existing = playerInFlight.get(playerInFlightKey);
+    if (existing) {
+      result = await existing;
+    } else {
+      const promise = querySteamPlayer(steamid64, config, fetchImpl)
+        .then((res) => {
+          if (res.httpStatus === 200 && config.cacheTtlDetail > 0) {
+            scheduleCacheWrite(c, cache.set(cacheKey, JSON.stringify(res.body), config.cacheTtlDetail));
+          }
+          return res;
+        })
+        .finally(() => {
+          playerInFlight.delete(playerInFlightKey);
+        });
+      playerInFlight.set(playerInFlightKey, promise);
+      result = await promise;
+    }
+
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json; charset=utf-8',
+      'X-Cache': 'MISS',
+    };
+    if (
+      (result.httpStatus === 429 || result.httpStatus === 503) &&
+      result.retryAfterSeconds &&
+      result.retryAfterSeconds > 0
+    ) {
+      headers['Retry-After'] = String(result.retryAfterSeconds);
+    }
+
+    return c.body(JSON.stringify(result.body), result.httpStatus, headers);
   });
 
   app.get('/ips', (c) => {
